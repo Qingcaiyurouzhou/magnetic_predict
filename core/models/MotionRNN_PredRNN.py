@@ -10,8 +10,9 @@ from core.layers.RealtimePhysicsLayer import RealtimePhysicsLayer
 
 # 定义各通道（Br,Bp,Bt,mask）的取值范围常量
 # 顺序必须与数据装载时的通道顺序保持一致：Br, Bp, Bt, mask
-FITS_MIN_VALUES = torch.tensor([-5000.0, -1000.0, -3000.0,   0.0])
-FITS_MAX_VALUES = torch.tensor([ 5000.0,  1000.0,  3000.0, 255.0])
+# 4_2: Br±3000, Bp±1000, Bt±1000
+FITS_MIN_VALUES = torch.tensor([-3000.0, -1000.0, -1000.0,   0.0])
+FITS_MAX_VALUES = torch.tensor([ 3000.0,  1000.0,  1000.0, 255.0])
 FITS_RANGE_VALUES = FITS_MAX_VALUES - FITS_MIN_VALUES
 
 # 为了兼容旧代码，保留单通道（Br）范围常量

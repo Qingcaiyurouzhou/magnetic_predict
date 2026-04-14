@@ -19,7 +19,7 @@ FITS_MIN_VALUE = -5000
 FITS_MAX_VALUE = 5000
 
 class InputHandle:
-    def __init__(self, datas, indices, input_param):
+    def __init__(self, datas, indices, input_param, headers=None):
         self.name = input_param['name']
         self.input_data_type = input_param.get('input_data_type', 'float32')
         self.minibatch_size = input_param['minibatch_size']
@@ -27,6 +27,7 @@ class InputHandle:
         self.channel = input_param['channel']
         self.datas = datas
         self.indices = indices
+        self.headers = headers if headers is not None else []  # FITS headers for each frame
         self.current_position = 0
         self.current_batch_indices = []
         self.current_input_length = input_param['seq_length']
@@ -165,6 +166,16 @@ class InputHandle:
         input_batch = input_batch.astype(self.input_data_type)
         return input_batch
 
+    def get_batch_headers(self):
+        """Get FITS headers for the current batch sequences."""
+        batch_headers = []
+        for meta in self.last_batch_meta:
+            begin = meta['start_index']
+            end = begin + self.current_input_length * self.interval
+            seq_headers = self.headers[begin:end:self.interval] if self.headers else []
+            batch_headers.append(seq_headers)
+        return batch_headers
+
     def print_stat(self):
         logger.info("Iterator Name: " + self.name)
         logger.info("    current_position: " + str(self.current_position))
@@ -175,20 +186,24 @@ class InputHandle:
 
 
 class SplitTestInputHandle:
-    """专门用于读取物理分割后的测试集（test_root/单元/seq_xxx/{input,gt}）。"""
-
-    def __init__(self, datas, indices, input_param):
-        # datas: [num_seq, seq_len, H, W, C]
-        self.name = input_param['name']
-        self.input_data_type = input_param.get('input_data_type', 'float32')
-        self.minibatch_size = input_param['minibatch_size']
-        self.image_width = input_param['image_width']
-        self.channel = input_param['channel']
-        self.seq_length = input_param['seq_length']
-
-        self.datas = datas
-        self.indices = indices  # 与序列一一对应的meta信息
+    """用于处理物理分割后的测试数据（AR_xxx/seq_xxx/{input,gt}结构）。
+    
+    支持懒加载模式：如果传入seq_paths而不是datas，则按需加载序列。
+    """
+    def __init__(self, datas, indices, input_param, headers=None, seq_paths=None, data_processor=None):
+        self.datas = datas  # [N, T, H, W, C] 或 None（懒加载模式）
+        self.indices = indices
+        self.headers = headers if headers is not None else []
+        self.seq_paths = seq_paths  # 懒加载模式：序列目录路径列表
+        self.data_processor = data_processor  # 懒加载模式：用于加载序列的DataProcess实例
         self.current_position = 0
+        self.current_batch_indices = []
+        # 兼容不同的参数名
+        self.current_input_length = input_param.get('input_length', input_param.get('seq_length', 24))
+        self.batch_size = input_param.get('batch_size', input_param.get('minibatch_size', 1))
+        self.minibatch_size = self.batch_size  # 兼容性
+        self.seq_length = self.current_input_length
+        self.name = input_param.get('name', 'split_test')
         self.order = []
         self.last_batch_meta = []
 
@@ -212,39 +227,46 @@ class SplitTestInputHandle:
         if self.no_batch_left():
             return None
 
-        end_pos = min(self.current_position + self.minibatch_size, self.total())
+        end_pos = min(self.current_position + self.batch_size, self.total())
         batch_indices = self.order[self.current_position:end_pos]
+        self.current_batch_indices = batch_indices
 
         if len(batch_indices) == 0:
             return None
 
         # 不足一个batch时，重复填充
-        if len(batch_indices) < self.minibatch_size:
-            logger.info(f"Padding split-test batch from {len(batch_indices)} to {self.minibatch_size} sequences")
-            repeat_factor = int(np.ceil(self.minibatch_size / len(batch_indices)))
-            batch_indices = (batch_indices * repeat_factor)[:self.minibatch_size]
-
-        batch_size = len(batch_indices)
-        input_batch = np.zeros(
-            (batch_size, self.seq_length, self.image_width, self.image_width, self.channel),
-            dtype=self.input_data_type,
-        )
+        if len(batch_indices) < self.batch_size:
+            logger.info(f"Padding split-test batch from {len(batch_indices)} to {self.batch_size} sequences")
+            repeat_factor = int(np.ceil(self.batch_size / len(batch_indices)))
+            batch_indices = (batch_indices * repeat_factor)[:self.batch_size]
 
         meta_batch = []
-        for i, seq_idx in enumerate(batch_indices):
-            seq = self.datas[seq_idx]
-            # 确保长度一致，不足则零填充，过长则截断
-            if seq.shape[0] < self.seq_length:
-                pad_len = self.seq_length - seq.shape[0]
-                logger.warning(
-                    f"Sequence {seq_idx} length {seq.shape[0]} < expected {self.seq_length}, padding {pad_len} frames"
-                )
-                seq = np.pad(seq, ((0, pad_len), (0, 0), (0, 0), (0, 0)), mode='constant')
-            elif seq.shape[0] > self.seq_length:
-                logger.warning(
-                    f"Sequence {seq_idx} length {seq.shape[0]} > expected {self.seq_length}, truncating to {self.seq_length}"
-                )
-                seq = seq[:self.seq_length]
+        batch_data = []
+        
+        for seq_idx in batch_indices:
+            # 懒加载模式：按需加载序列
+            if self.seq_paths is not None and self.data_processor is not None:
+                seq_path = self.seq_paths[seq_idx]
+                seq, seq_headers = self.data_processor._load_split_sequence(seq_path)
+                if seq is None:
+                    print(f"[ERROR] Failed to load sequence {seq_path}, using zero data")
+                    seq = np.zeros((self.data_processor.seq_len, 
+                                   self.data_processor.image_width,
+                                   self.data_processor.image_width, 4), dtype=np.float32)
+                    seq_headers = []
+                # 更新headers
+                if seq_idx < len(self.headers):
+                    self.headers[seq_idx] = seq_headers
+                else:
+                    while len(self.headers) <= seq_idx:
+                        self.headers.append([])
+                    self.headers[seq_idx] = seq_headers
+                # 更新meta中的headers
+                if seq_idx < len(self.indices):
+                    self.indices[seq_idx]['headers'] = seq_headers
+            else:
+                # 原有模式：从预加载的数据中获取
+                seq = self.datas[seq_idx]
 
             # clip 到合理范围，并修复 NaN/Inf
             seq = np.clip(seq, FITS_MIN_VALUE, FITS_MAX_VALUE)
@@ -252,12 +274,20 @@ class SplitTestInputHandle:
                 logger.warning(f"Fixing NaN/Inf values in split-test sequence {seq_idx}")
                 seq = np.nan_to_num(seq, nan=0.0, posinf=FITS_MAX_VALUE, neginf=FITS_MIN_VALUE)
 
-            input_batch[i] = seq
+            batch_data.append(seq)
             meta_batch.append(self.indices[seq_idx])
 
         self.last_batch_meta = meta_batch
-        self.current_position += self.minibatch_size
-        return input_batch.astype(self.input_data_type)
+        batch_array = np.stack(batch_data, axis=0).astype(np.float32)
+        return batch_array
+
+    def get_batch_headers(self):
+        """Get FITS headers for the current batch sequences."""
+        batch_headers = []
+        for i, meta in enumerate(self.last_batch_meta):
+            seq_headers = meta.get('headers', [])
+            batch_headers.append(seq_headers)
+        return batch_headers
 
     def print_stat(self):
         logger.info("Iterator Name (split test): " + self.name)
@@ -336,7 +366,10 @@ class DataProcess:
                     
                 # Load all three components and combine into a single 3-channel array
                 try:
-                    br_data = fits.open(ar_data[ar_num][timestamp]['Br'])[1].data
+                    br_fits = fits.open(ar_data[ar_num][timestamp]['Br'])
+                    br_data = br_fits[1].data
+                    br_header = br_fits[1].header.copy()  # 保存Br的header（包含WCS和时间信息）
+                    br_fits.close()
                     bp_data = fits.open(ar_data[ar_num][timestamp]['Bp'])[1].data
                     bt_data = fits.open(ar_data[ar_num][timestamp]['Bt'])[1].data
                     
@@ -379,12 +412,13 @@ class DataProcess:
                     # Stack components into 4-channel array [width, height, 4]
                     combined_data = np.stack([br_data, bp_data, bt_data, mask_data], axis=2).astype(np.float32)
                     
-                    # Store data and metadata
+                    # Store data, metadata, and header
                     frames_np.append(combined_data)
                     frames_metadata.append({
                         'ar_num': ar_num,
                         'timestamp': timestamp,
-                        'datetime': datetime.strptime(timestamp, '%Y%m%d_%H%M%S')
+                        'datetime': datetime.strptime(timestamp, '%Y%m%d_%H%M%S'),
+                        'header': br_header  # 保存完整的FITS header
                     })
                     
                     # 更新该活动区的帧计数
@@ -477,7 +511,10 @@ class DataProcess:
         else:
             print(f"Selected {len(indices)} sequences for testing")
         
-        return frames_np, indices
+        # 提取headers列表
+        headers_list = [meta.get('header', None) for meta in frames_metadata]
+        
+        return frames_np, indices, headers_list
 
     def _is_split_test_root(self, data_dir):
         """检测 data_dir 是否为物理分割后的测试根目录: root/单元/seq_xxx/{input,gt}."""
@@ -503,7 +540,7 @@ class DataProcess:
         return False
 
     def _load_split_sequence(self, seq_dir):
-        """从单个 seq_xxx 目录读取一个完整序列 (input+gt)。"""
+        """从单个 seq_xxx 目录读取一个完整序列 (input+gt)，返回数据和headers。"""
         image_w = self.image_width
 
         # 收集 frameXX 的 Br 路径，支持 input/ 和 gt/ 两个子目录
@@ -523,7 +560,7 @@ class DataProcess:
 
         if not frame_map:
             print(f"[WARN] No frames found in split sequence dir {seq_dir}")
-            return None
+            return None, None
 
         frame_nos = sorted(frame_map.keys())
         # 统一处理帧数：超过 self.seq_len 的只取前 self.seq_len，不足则发出警告
@@ -535,18 +572,23 @@ class DataProcess:
 
         seq_len = min(len(frame_nos), self.seq_len)
         frames = []
+        headers = []
         for frame_no in frame_nos[:seq_len]:
             br_path = frame_map[frame_no]
             base_dir = os.path.dirname(br_path)
             base_name = f"frame{frame_no:02d}"
             try:
-                br_data = fits.open(br_path)[1].data
+                br_fits = fits.open(br_path)
+                br_data = br_fits[1].data
+                br_header = br_fits[1].header.copy()  # 保存header
+                br_fits.close()
+                headers.append(br_header)
                 bp_path = os.path.join(base_dir, f"{base_name}_Bp.fits")
                 bt_path = os.path.join(base_dir, f"{base_name}_Bt.fits")
 
                 if not os.path.exists(bp_path) or not os.path.exists(bt_path):
                     print(f"[WARN] Missing Bp/Bt for frame {frame_no} in {seq_dir}")
-                    return None
+                    return None, None
 
                 bp_data = fits.open(bp_path)[1].data
                 bt_data = fits.open(bt_path)[1].data
@@ -577,11 +619,11 @@ class DataProcess:
                 frames.append(combined)
             except Exception as e:
                 print(f"[WARN] Error loading frame {frame_no} in {seq_dir}: {e}")
-                return None
+                return None, None
 
-        return np.stack(frames, axis=0)
+        return np.stack(frames, axis=0), headers
 
-    def load_split_test_data(self, data_dir):
+    def load_split_test_data(self, data_dir, lazy_load=True):
         """从物理分割后的测试根目录读取所有序列。
 
         目录结构示例：
@@ -593,9 +635,14 @@ class DataProcess:
                     ...
                   gt/
                     frame13_Br.fits, ...
+
+        Args:
+            data_dir: 数据根目录
+            lazy_load: 是否使用懒加载模式（默认True）。懒加载模式下只记录路径，不立即加载数据。
         """
-        print(f"[DEBUG] Using physically split test data from {data_dir}")
+        print(f"[DEBUG] Using physically split test data from {data_dir} (lazy_load={lazy_load})")
         sequences = []
+        seq_paths = []  # 懒加载模式：存储序列目录路径
         indices = []
 
         stride_per_ar = 1
@@ -614,9 +661,15 @@ class DataProcess:
                 if not seq_name.startswith('seq'):
                     continue
 
-                seq_array = self._load_split_sequence(seq_dir)
-                if seq_array is None:
-                    continue
+                if lazy_load:
+                    # 懒加载模式：只记录路径和元数据，不加载实际数据
+                    seq_array = None
+                    seq_headers = []  # 懒加载模式下headers也延迟加载
+                else:
+                    # 立即加载模式
+                    seq_array, seq_headers = self._load_split_sequence(seq_dir)
+                    if seq_array is None:
+                        continue
 
                 try:
                     seq_idx = int(seq_name.split('seq_')[-1])
@@ -634,48 +687,71 @@ class DataProcess:
                     'start_time': 'NA',
                     'unit': unit_name,
                     'seq_name': seq_name,
+                    'headers': seq_headers,  # 懒加载模式下为空列表
                 }
 
-                per_unit.append((seq_idx, seq_array, meta))
+                per_unit.append((seq_idx, seq_dir, seq_array, meta))
 
             if not per_unit:
                 continue
 
             per_unit.sort(key=lambda x: x[0])
 
-            for i, (_, seq_array, meta) in enumerate(per_unit):
+            for i, (_, seq_dir, seq_array, meta) in enumerate(per_unit):
                 if i % stride_per_ar != 0:
                     continue
-                sequences.append(seq_array)
+                if lazy_load:
+                    seq_paths.append(seq_dir)
+                else:
+                    sequences.append(seq_array)
                 indices.append(meta)
 
-        if not sequences:
-            print(f"[WARN] No split test sequences found under {data_dir}")
-            return [], []
+        if lazy_load:
+            if not seq_paths:
+                print(f"[WARN] No split test sequences found under {data_dir}")
+                return None, [], [], seq_paths
+            print(f"Found {len(seq_paths)} split test sequences from {data_dir} (lazy load mode)")
+            # 懒加载模式：返回None作为datas，返回seq_paths
+            all_headers = [[] for _ in indices]  # 占位符，实际加载时填充
+            return None, indices, all_headers, seq_paths
+        else:
+            if not sequences:
+                print(f"[WARN] No split test sequences found under {data_dir}")
+                return [], [], [], []
+            datas = np.stack(sequences, axis=0).astype(np.float32)
+            print(f"Loaded {datas.shape[0]} split test sequences from {data_dir}")
+            # 提取所有序列的headers
+            all_headers = [meta.get('headers', []) for meta in indices]
+            return datas, indices, all_headers, []
 
-        datas = np.stack(sequences, axis=0).astype(np.float32)
-        print(f"Loaded {datas.shape[0]} split test sequences from {data_dir}")
-        return datas, indices
-
-    def get_train_input_handle(self):
+    def get_train_input_handle(self, lazy_load=False):
         data_dir = self.paths[0]
         # 如果检测到是物理分割后的目录 (AR_xxx/seq_xxx/{input,gt})，则走新的 SplitTestInputHandle
         if self._is_split_test_root(data_dir):
-            train_data, train_indices = self.load_split_test_data(data_dir)
-            return SplitTestInputHandle(train_data, train_indices, self.input_param)
+            train_data, train_indices, train_headers, seq_paths = self.load_split_test_data(data_dir, lazy_load=lazy_load)
+            if lazy_load:
+                return SplitTestInputHandle(train_data, train_indices, self.input_param, 
+                                           headers=train_headers, seq_paths=seq_paths, data_processor=self)
+            else:
+                return SplitTestInputHandle(train_data, train_indices, self.input_param, headers=train_headers)
         # 否则保持原有按AR划分的数据加载方式
-        train_data, train_indices = self.load_data(self.paths, mode='train')
-        return InputHandle(train_data, train_indices, self.input_param)
+        train_data, train_indices, train_headers = self.load_data(self.paths, mode='train')
+        return InputHandle(train_data, train_indices, self.input_param, headers=train_headers)
 
-    def get_test_input_handle(self):
+    def get_test_input_handle(self, lazy_load=True):
         data_dir = self.paths[0]
         # 如果检测到是物理分割后的目录 (AR_xxx/seq_xxx/{input,gt})，则走新的 SplitTestInputHandle
         if self._is_split_test_root(data_dir):
-            test_data, test_indices = self.load_split_test_data(data_dir)
-            return SplitTestInputHandle(test_data, test_indices, self.input_param)
+            test_data, test_indices, test_headers, seq_paths = self.load_split_test_data(data_dir, lazy_load=lazy_load)
+            if lazy_load:
+                # 懒加载模式：传入seq_paths和self引用
+                return SplitTestInputHandle(test_data, test_indices, self.input_param, 
+                                           headers=test_headers, seq_paths=seq_paths, data_processor=self)
+            else:
+                return SplitTestInputHandle(test_data, test_indices, self.input_param, headers=test_headers)
         # 否则保持原有按AR划分的数据加载方式
-        test_data, test_indices = self.load_data(self.paths, mode='test')
-        return InputHandle(test_data, test_indices, self.input_param)
+        test_data, test_indices, test_headers = self.load_data(self.paths, mode='test')
+        return InputHandle(test_data, test_indices, self.input_param, headers=test_headers)
 
 
 def main():

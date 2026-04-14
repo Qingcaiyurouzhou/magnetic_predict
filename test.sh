@@ -1,14 +1,13 @@
 export CUDA_VISIBLE_DEVICES=0
 export CUDA_LAUNCH_BLOCKING=1
-export TARGET_PRED_LENGTH=48
 python -u run.py \
     --is_training 0 \
     --device cuda \
     --dataset_name solar_magnetogram \
-    --train_data_paths /data/zhouyuqing/data_4_23/jsoc_2021_data \
-    --valid_data_paths /data/zhouyuqing/11_21/test_data/jsoc_2021_data_split \
-    --save_dir checkpoints/8_9_test \
-    --gen_frm_dir /data/zhouyuqing/11_21/results_compare_12_16_manual/MotionRNN_main \
+    --train_data_paths /path/to/your/train_data \
+    --valid_data_paths /path/to/your/test_or_valid_data \
+    --save_dir checkpoints/your_test_experiment \
+    --gen_frm_dir results/your_test_experiment \
     --model_name MotionRNN_PredRNN \
     --reverse_input 1 \
     --img_height 128 \
@@ -30,5 +29,5 @@ python -u run.py \
     --max_iterations 80000 \
     --display_interval 1000 \
     --test_interval 1000 \
-    --pretrained_model  /data/zhouyuqing/11_21/MotionRNN/model.ckpt-59950 \
+    --pretrained_model /path/to/your/pretrained_model.ckpt \
     --num_save_samples 1000

@@ -9,13 +9,14 @@ from astropy.io import fits
 import re
 
 # 定义各通道（Br,Bp,Bt）的范围常量，用于可视化
-FITS_MIN_VALUES = np.array([-5000, -1000, -3000], dtype=np.float32)
-FITS_MAX_VALUES = np.array([ 5000,  1000,  3000], dtype=np.float32)
+# 4_2: Br±3000, Bp±1000, Bt±1000
+FITS_MIN_VALUES = np.array([-3000, -1000, -1000], dtype=np.float32)
+FITS_MAX_VALUES = np.array([ 3000,  1000,  1000], dtype=np.float32)
 FITS_RANGE_VALUES = FITS_MAX_VALUES - FITS_MIN_VALUES
 
 # 旧单通道常量（兼容）
-FITS_MIN_VALUE = -5000
-FITS_MAX_VALUE = 5000
+FITS_MIN_VALUE = -3000
+FITS_MAX_VALUE = 3000
 FITS_RANGE = FITS_MAX_VALUE - FITS_MIN_VALUE
 
 
@@ -58,6 +59,8 @@ def test(model, test_input_handle, configs, itr):
     while not test_input_handle.no_batch_left():
         batch_id = batch_id + 1
         test_ims = test_input_handle.get_batch()
+        # 获取本批次的FITS headers
+        batch_headers = test_input_handle.get_batch_headers() if hasattr(test_input_handle, 'get_batch_headers') else []
         # 打印本批次每个序列的活动区编号和起始时间
         meta_list = getattr(test_input_handle, 'last_batch_meta', [])
         for meta in meta_list:
@@ -149,20 +152,42 @@ def test(model, test_input_handle, configs, itr):
                 path = os.path.join(res_path, f"{batch_id}_unknown_unknown")
             os.makedirs(path, exist_ok=True)
             
+            # 获取当前序列的headers（如果可用）
+            seq_headers = batch_headers[0] if batch_headers and len(batch_headers) > 0 else []
+            
             # 保存真实值的FITS文件 (1-24)
             for i in range(configs.total_length):
                 img_gt_data = test_ims[0, i, :, :, :]
                 frame_type = "gt"
                 frame_num = i + 1  # 从1开始计数
                 
+                # 获取原始header（如果可用）
+                orig_header = seq_headers[i] if i < len(seq_headers) else None
+                
                 # 分别保存Br, Bp, Bt三个分量
                 for ch_idx, comp_type in enumerate(['Br', 'Bp', 'Bt']):
                     hdu = fits.PrimaryHDU(img_gt_data[:, :, ch_idx])
+                    
+                    # 复制原始header中的关键信息（WCS坐标和时间）
+                    if orig_header is not None:
+                        wcs_keys = ['CRVAL1', 'CRVAL2', 'CRPIX1', 'CRPIX2', 'CDELT1', 'CDELT2',
+                                    'CTYPE1', 'CTYPE2', 'CUNIT1', 'CUNIT2', 'CROTA2',
+                                    'LONPOLE', 'LATPOLE', 'RSUN_REF', 'DSUN_OBS']
+                        time_keys = ['T_REC', 'T_OBS', 'DATE', 'DATE-OBS', 'DATE_OBS']
+                        other_keys = ['HARPNUM', 'NOAA_AR', 'TELESCOP', 'INSTRUME', 'CONTENT']
+                        
+                        for key in wcs_keys + time_keys + other_keys:
+                            if key in orig_header:
+                                try:
+                                    hdu.header[key] = (orig_header[key], orig_header.comments[key] if key in orig_header.comments else '')
+                                except:
+                                    pass
+
                     hdu.header['CHANNEL'] = comp_type
                     hdu.header['FRAME'] = frame_num
                     hdu.header['DATAMIN'] = np.min(img_gt_data[:, :, ch_idx])
                     hdu.header['DATAMAX'] = np.max(img_gt_data[:, :, ch_idx])
-                    hdu.header['DATE'] = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                    hdu.header['SAVEDATE'] = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
                     
                     fits_name = f'{frame_type}{frame_num}_{comp_type}.fits'
                     fits_path = os.path.join(path, fits_name)
@@ -195,15 +220,36 @@ def test(model, test_input_handle, configs, itr):
                 img_pd = np.maximum(img_pd, FITS_MIN_VALUE)
                 img_pd = np.minimum(img_pd, FITS_MAX_VALUE)
                 
+                # 使用对应真实帧的header作为参考（如果可用）
+                ref_idx = configs.input_length + i
+                ref_header = seq_headers[ref_idx] if ref_idx < len(seq_headers) else None
+                
                 # 分别保存Br, Bp, Bt三个分量
                 for ch_idx, comp_type in enumerate(['Br', 'Bp', 'Bt']):
                     hdu = fits.PrimaryHDU(img_pd[:, :, ch_idx])
+                    
+                    # 复制参考header中的关键信息（WCS坐标和时间）
+                    if ref_header is not None:
+                        wcs_keys = ['CRVAL1', 'CRVAL2', 'CRPIX1', 'CRPIX2', 'CDELT1', 'CDELT2',
+                                    'CTYPE1', 'CTYPE2', 'CUNIT1', 'CUNIT2', 'CROTA2',
+                                    'LONPOLE', 'LATPOLE', 'RSUN_REF', 'DSUN_OBS']
+                        time_keys = ['T_REC', 'T_OBS', 'DATE', 'DATE-OBS', 'DATE_OBS']
+                        other_keys = ['HARPNUM', 'NOAA_AR', 'TELESCOP', 'INSTRUME', 'CONTENT']
+                        
+                        for key in wcs_keys + time_keys + other_keys:
+                            if key in ref_header:
+                                try:
+                                    hdu.header[key] = (ref_header[key], ref_header.comments[key] if key in ref_header.comments else '')
+                                except:
+                                    pass
+
                     hdu.header['CHANNEL'] = comp_type
                     hdu.header['FRAME'] = frame_num
                     hdu.header['DATAMIN'] = np.min(img_pd[:, :, ch_idx])
                     hdu.header['DATAMAX'] = np.max(img_pd[:, :, ch_idx])
-                    hdu.header['DATE'] = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-                    hdu.header['PREDICTED'] = True
+                    hdu.header['SAVEDATE'] = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                    hdu.header['PREDICTED'] = (True, 'Predicted by model')
+                    hdu.header['COMMENT'] = f'Predicted frame {frame_num}'
                     
                     fits_name = f'{frame_type}{frame_num}_{comp_type}.fits'
                     fits_path = os.path.join(path, fits_name)

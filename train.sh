@@ -4,10 +4,10 @@ python -u run.py \
     --is_training 1 \
     --device cuda \
     --dataset_name solar_magnetogram \
-    --train_data_paths /data/zhouyuqing/11_21/train_data/jsoc_2022_data_split \
-    --valid_data_paths /data/zhouyuqing/11_21/train_data/jsoc_2022_data_split \
-    --save_dir checkpoints/1126train \
-    --gen_frm_dir results/1126train \
+    --train_data_paths /path/to/your/train_data \
+    --valid_data_paths /path/to/your/valid_data \
+    --save_dir checkpoints/your_train_experiment \
+    --gen_frm_dir results/your_train_experiment \
     --model_name MotionRNN_PredRNN \
     --reverse_input 1 \
     --img_height 128 \
@@ -29,4 +29,4 @@ python -u run.py \
     --max_iterations 3000000 \
     --display_interval 50 \
     --test_interval 50 \
-    --pretrained_model  model.ckpt-59950
+    --pretrained_model /path/to/your/pretrained_model.ckpt
